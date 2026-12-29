@@ -1,13 +1,78 @@
-//! Linux-only metric collection, read directly from /proc and statvfs.
+//! Linux metric collection, read directly from /proc, /sys and statvfs.
 //! sysinfo is not used: it misreports memory and disk for this purpose.
 
 use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
-use std::time::Instant;
 
-use serde::Serialize;
+use super::{is_public, pick};
+
+// ---- the primitives `collect` drives -------------------------------------
+// Each reads the kernel once and returns the two figures the report carries.
+// `virtualization`, `addresses`, `uptime` and `cpu_jiffies` are the collector's
+// own functions below, widened to `pub(crate)`; the rest wrap them.
+
+pub(crate) fn hostname() -> String {
+    read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".into())
+}
+
+pub(crate) fn os_pretty() -> String {
+    os_pretty_name()
+}
+
+pub(crate) fn kernel() -> String {
+    read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".into())
+}
+
+pub(crate) fn cpu_info() -> (String, u32) {
+    cpuinfo()
+}
+
+pub(crate) fn load() -> [f32; 3] {
+    loadavg()
+}
+
+pub(crate) fn mem() -> (u64, u64) {
+    mem_used(&meminfo())
+}
+
+pub(crate) fn swap() -> (u64, u64) {
+    swap_used(&meminfo())
+}
+
+pub(crate) fn disk() -> (u64, u64) {
+    disk_usage(&real_mount_points())
+}
+
+/// Every candidate interface with its lifetime byte counters; the caller
+/// applies the `--iface` filter and the built-in rules.
+pub(crate) fn net() -> Vec<(String, u64, u64)> {
+    net_dev(&fs::read_to_string("/proc/net/dev").unwrap_or_default())
+        .map(|(n, r, t)| (n.to_owned(), r, t))
+        .collect()
+}
+
+pub(crate) fn conns() -> (u32, u32) {
+    conn_counts()
+}
+
+pub(crate) fn procs() -> u32 {
+    proc_count()
+}
+
+pub(crate) fn boot_id() -> String {
+    read_trim("/proc/sys/kernel/random/boot_id").unwrap_or_default()
+}
+
+/// Whether an interface name is counted under the built-in rules, before any
+/// `--iface` filter. Names the stack/tunnel/container exclusions that apply on
+/// Linux; a listed name still counts, and an excluded name still loses.
+pub(crate) fn iface_counted(name: &str) -> bool {
+    !skip_iface(name) && !is_stacked(name) && !counted_elsewhere(Path::new(SYS_NET), name)
+}
+
+// ---- the kernel's own files ----------------------------------------------
 
 /// Interfaces that carry neither this machine's traffic nor its identity:
 /// loopback, container and VM networks, and tunnels whose bytes reach the wire
@@ -98,262 +163,6 @@ const SKIP_FSTYPES: &[&str] = &[
     "9p",
 ];
 
-#[derive(Serialize, PartialEq)]
-pub struct Facts {
-    pub hostname: String,
-    pub os: String,
-    pub kernel: String,
-    pub arch: String,
-    pub virt: String,
-    pub cpu_name: String,
-    pub cpu_cores: u32,
-    pub agent_version: String,
-    /// The host's own addresses, public ones first; see [`pick`]. The hub sees
-    /// only the family the agent connected over.
-    pub ipv4: String,
-    pub ipv6: String,
-}
-
-#[derive(Serialize)]
-pub struct Metrics {
-    /// Names the span over which `net_rx_total` and `net_tx_total` readings
-    /// are comparable. The hub only tests it for equality, and a change makes
-    /// it re-baseline rather than book the difference. It is the kernel's boot
-    /// id, which changes when the counters restart at zero, then `/` and a
-    /// digest of the interfaces summed: an interface joining the sum within one
-    /// boot -- a reclassified device, a changed `--iface` -- would otherwise
-    /// have its lifetime bytes booked as traffic.
-    pub boot_id: String,
-    /// The `--iface` this agent runs with, empty for the default rules. Shown
-    /// by the panel, which reinstalls with it.
-    pub iface: String,
-    pub uptime: u64,
-    pub cpu: f32,
-    pub load: [f32; 3],
-    pub mem_total: u64,
-    pub mem_used: u64,
-    pub swap_total: u64,
-    pub swap_used: u64,
-    pub disk_total: u64,
-    pub disk_used: u64,
-    /// The counted interfaces' lifetime byte counters, summed. The hub
-    /// accumulates these; the agent stores nothing and does not attempt to
-    /// survive a reboot.
-    pub net_rx_total: u64,
-    pub net_tx_total: u64,
-    pub net_rx: u64,
-    pub net_tx: u64,
-    pub tcp: u32,
-    pub udp: u32,
-    pub procs: u32,
-}
-
-/// The traffic filter set by `--iface`: full interface names separated by
-/// commas.
-///
-/// A plain entry makes the list the whole answer: nothing unlisted is counted.
-/// Only the machine's owner knows which port faces the provider on a router,
-/// where a forwarded byte crosses two real NICs, or whether a Proxmox host's
-/// `vmbr0` alone should count. A listed name is counted whatever the built-in
-/// rules say, since that is how `vmbr0` or `pppoe-wan` is chosen. An entry
-/// starting with `-` removes that interface from what is counted otherwise,
-/// which one batch command can apply across machines whose other NICs are named
-/// differently. Exclusions win over inclusions.
-#[derive(Default)]
-pub struct Ifaces {
-    spec: String,
-    only: Vec<String>,
-    skip: Vec<String>,
-}
-
-impl Ifaces {
-    pub fn parse(spec: &str) -> Result<Self, String> {
-        let entries: Vec<&str> = spec.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
-        let mut ifaces = Self { spec: entries.join(","), ..Self::default() };
-        for entry in entries {
-            let (list, name) = match entry.strip_prefix('-') {
-                Some(name) => (&mut ifaces.skip, name),
-                None => (&mut ifaces.only, entry),
-            };
-            // Rejected rather than left to match nothing or everything: each
-            // would silently change the totals. install-agent.sh and the panel refuse
-            // these too, and admit only letters, digits, `.`, `_` and `-`.
-            if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
-                return Err(format!(
-                    "--iface: {entry:?} is not an interface name; give full names separated by commas"
-                ));
-            }
-            list.push(name.to_owned());
-        }
-        Ok(ifaces)
-    }
-
-    fn counts(&self, sys: &Path, name: &str) -> bool {
-        if self.skip.iter().any(|n| n == name) {
-            return false;
-        }
-        if !self.only.is_empty() {
-            return self.only.iter().any(|n| n == name);
-        }
-        !skip_iface(name) && !is_stacked(name) && !counted_elsewhere(sys, name)
-    }
-}
-
-/// See [`Metrics::boot_id`]. The names are sorted, since /proc/net/dev lists a
-/// recreated interface in a new position without the set having changed, and
-/// hashed with FNV-1a, whose output no Rust release can alter.
-///
-/// ponytail: every change of the set costs the hub one interval on every
-/// interface, including a freshly created one, whose counter starts at zero and
-/// would have added correctly. Where counted interfaces come and go -- pods under
-/// names no rule knows, pppN on a VPN server -- each event loses one interval.
-/// Per-interface counters in the report, summed by the hub, would remove the
-/// loss; an offset kept here would not, as it dies with the process and takes the
-/// traffic of the downtime with it.
-fn epoch<'a>(boot_id: &str, names: impl Iterator<Item = &'a str>) -> String {
-    let mut names: Vec<&str> = names.collect();
-    names.sort_unstable();
-    // A newline cannot occur in an interface name, so no two sets join alike.
-    let digest = names
-        .join("\n")
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    format!("{boot_id}/{digest:016x}")
-}
-
-#[derive(Default)]
-pub struct Collector {
-    ifaces: Ifaces,
-    prev_cpu: Option<(u64, u64)>,
-    /// When the last sample was taken, and each counted interface's counters.
-    prev_net_at: Option<Instant>,
-    prev_net: HashMap<String, (u64, u64)>,
-}
-
-impl Collector {
-    pub fn new(ifaces: Ifaces) -> Self {
-        Self { ifaces, ..Self::default() }
-    }
-
-    /// The interfaces the traffic totals include at this moment.
-    pub fn counted_ifaces(&self) -> Vec<String> {
-        let dev = fs::read_to_string("/proc/net/dev").unwrap_or_default();
-        self.counted(&dev).into_iter().map(|(name, ..)| name.to_owned()).collect()
-    }
-
-    fn counted<'a>(&self, dev: &'a str) -> Vec<(&'a str, u64, u64)> {
-        net_dev(dev).filter(|(name, ..)| self.ifaces.counts(Path::new(SYS_NET), name)).collect()
-    }
-
-    /// Memory, swap and disk totals as a report carries them, for the first
-    /// hello of a session alone. A hub that stores the capacities from the
-    /// hello -- one from 1.3 or earlier never takes them from a report --
-    /// would otherwise record zeros. They stay out of [`Facts`], which a
-    /// session resends whenever it differs, and a total that floats with
-    /// writes, as on ZFS, would resend it every minute.
-    pub fn capacities(&self) -> [(&'static str, u64); 3] {
-        let mem = meminfo();
-        [
-            ("mem_total", mem_used(&mem).0),
-            ("swap_total", swap_used(&mem).0),
-            ("disk_total", disk_usage(&real_mount_points()).0),
-        ]
-    }
-
-    pub fn facts(&self) -> Facts {
-        let (v4, v6) = addresses();
-        let (cpu_name, cpu_cores) = cpuinfo();
-        Facts {
-            hostname: read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".into()),
-            os: os_pretty_name(),
-            kernel: read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".into()),
-            arch: std::env::consts::ARCH.into(),
-            virt: virtualization(),
-            cpu_name,
-            cpu_cores,
-            agent_version: env!("CARGO_PKG_VERSION").into(),
-            ipv4: v4,
-            ipv6: v6,
-        }
-    }
-
-    pub fn collect(&mut self) -> Metrics {
-        let mem = meminfo();
-        let (mem_total, mem_used) = mem_used(&mem);
-        let (swap_total, swap_used) = swap_used(&mem);
-        let (disk_total, disk_used) = disk_usage(&real_mount_points());
-        let dev = fs::read_to_string("/proc/net/dev").unwrap_or_default();
-        let counted = self.counted(&dev);
-        let (rx_total, tx_total) = totals(&counted);
-        let boot_id = epoch(
-            &read_trim("/proc/sys/kernel/random/boot_id").unwrap_or_default(),
-            counted.iter().map(|(name, ..)| *name),
-        );
-        let (rx, tx) = self.net_rate(&counted, Instant::now());
-        let (tcp, udp) = conn_counts();
-
-        Metrics {
-            boot_id,
-            iface: self.ifaces.spec.clone(),
-            uptime: uptime(),
-            cpu: self.cpu_percent(),
-            load: loadavg(),
-            mem_total,
-            mem_used,
-            swap_total,
-            swap_used,
-            disk_total,
-            disk_used,
-            net_rx_total: rx_total,
-            net_tx_total: tx_total,
-            net_rx: rx,
-            net_tx: tx,
-            tcp,
-            udp,
-            procs: proc_count(),
-        }
-    }
-
-    /// CPU busy share since the previous call. The first call has no baseline
-    /// and reports 0 rather than a since-boot average.
-    fn cpu_percent(&mut self) -> f32 {
-        let Some(now) = cpu_jiffies() else {
-            return 0.0;
-        };
-        let pct = self.prev_cpu.map_or(0.0, |prev| busy_percent(prev, now));
-        self.prev_cpu = Some(now);
-        pct
-    }
-
-    /// Per interface, over those in both samples: one joining brings a lifetime
-    /// counter that is not this interval's traffic, and one whose counter
-    /// restarted moved backwards. Either would otherwise read as a burst in the
-    /// history. Kept in memory only.
-    fn net_rate(&mut self, counted: &[(&str, u64, u64)], now: Instant) -> (u64, u64) {
-        let rate = match self.prev_net_at {
-            Some(t) => {
-                let secs = now.saturating_duration_since(t).as_secs_f64();
-                let (rx, tx) = counted
-                    .iter()
-                    .filter_map(|(name, rx, tx)| {
-                        let (prx, ptx) = self.prev_net.get(*name)?;
-                        Some((rx.saturating_sub(*prx), tx.saturating_sub(*ptx)))
-                    })
-                    .fold((0u64, 0u64), |(a, b), (r, t)| (a.saturating_add(r), b.saturating_add(t)));
-                if secs <= 0.0 {
-                    (0, 0)
-                } else {
-                    ((rx as f64 / secs) as u64, (tx as f64 / secs) as u64)
-                }
-            }
-            None => (0, 0),
-        };
-        self.prev_net_at = Some(now);
-        self.prev_net = counted.iter().map(|(n, r, t)| ((*n).to_owned(), (*r, *t))).collect();
-        rate
-    }
-}
-
 fn read_trim(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
 }
@@ -406,21 +215,7 @@ fn swap_used(m: &HashMap<String, u64>) -> (u64, u64) {
     (total, total.saturating_sub(g("SwapFree")))
 }
 
-/// Busy share between two `(total, idle)` jiffy readings.
-///
-/// Split out of [`Collector::cpu_percent`] so the arithmetic can be asserted
-/// directly rather than only against a live machine.
-fn busy_percent(prev: (u64, u64), now: (u64, u64)) -> f32 {
-    let ((pt, pi), (total, idle)) = (prev, now);
-    if total <= pt {
-        return 0.0;
-    }
-    let dt = (total - pt) as f32;
-    let di = idle.saturating_sub(pi) as f32;
-    ((dt - di) / dt * 100.0).clamp(0.0, 100.0)
-}
-
-fn cpu_jiffies() -> Option<(u64, u64)> {
+pub(crate) fn cpu_jiffies() -> Option<(u64, u64)> {
     parse_cpu_jiffies(&fs::read_to_string("/proc/stat").ok()?)
 }
 
@@ -443,7 +238,7 @@ fn loadavg() -> [f32; 3] {
     [next(), next(), next()]
 }
 
-fn uptime() -> u64 {
+pub(crate) fn uptime() -> u64 {
     fs::read_to_string("/proc/uptime")
         .ok()
         .and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok())
@@ -458,7 +253,7 @@ fn uptime() -> u64 {
 /// machine's address. [`is_stacked`] is not applied here: it answers whether
 /// bytes were already counted lower down, and a bridge holding the host address
 /// is both stacked and this machine.
-fn addresses() -> (String, String) {
+pub(crate) fn addresses() -> (String, String) {
     let transient = transient_v6(&fs::read_to_string("/proc/net/if_inet6").unwrap_or_default());
     let held: Vec<IpAddr> = if_addrs::get_if_addrs()
         .unwrap_or_default()
@@ -486,21 +281,6 @@ fn lends_address(name: &str, ip: IpAddr) -> bool {
     }
 }
 
-/// A public address before any other, then a stable v6 before a transient
-/// one; ties keep the kernel's order. Taking the first address instead would
-/// report a ULA or a proxy's TUN address whenever its interface is listed
-/// ahead of the one holding the public address: an LXC guest with a ULA on
-/// eth0 and its public /128 on eth1 would report the ULA.
-fn pick(held: &[IpAddr], transient: &[Ipv6Addr]) -> (String, String) {
-    let best = |v6: bool| {
-        held.iter()
-            .filter(|ip| ip.is_ipv6() == v6)
-            .min_by_key(|ip| (!is_public(**ip), matches!(ip, IpAddr::V6(a) if transient.contains(a))))
-            .map_or_else(String::new, ToString::to_string)
-    };
-    (best(false), best(true))
-}
-
 /// IPv6 addresses held but not worth reporting: temporary (privacy extensions,
 /// replaced daily), deprecated (past their preferred lifetime, as an old
 /// prefix is after a home line redials), tentative, or failed duplicate
@@ -517,37 +297,6 @@ fn transient_v6(text: &str) -> Vec<Ipv6Addr> {
             (flags & TRANSIENT != 0).then(|| Ipv6Addr::from(addr))
         })
         .collect()
-}
-
-/// Globally routable. Excluded on the v4 side: RFC 1918, CGNAT (100.64/10),
-/// loopback, link-local, 0/8, 192.0.0/24 (where 464XLAT places its CLAT),
-/// 198.18/15 (the fake-IP range TUN-mode proxies such as Clash assign to
-/// themselves), multicast and reserved. On the v6 side only 2000::/3 counts,
-/// which leaves out ULA (fc00::/7), link-local and loopback.
-///
-/// The hub applies the same ranges to the addresses this agent reports; the two
-/// lists are to be changed together.
-pub fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || a == 0
-                || a >= 224
-                || (a == 100 && b & 0xc0 == 64)
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 198 && b & 0xfe == 18))
-        }
-        IpAddr::V6(v6) => v6.segments()[0] & 0xe000 == 0x2000,
-    }
-}
-
-/// Sums the kernel's lifetime byte counters of the counted interfaces, one
-/// count per byte on the wire.
-fn totals(counted: &[(&str, u64, u64)]) -> (u64, u64) {
-    counted.iter().fold((0, 0), |(rx, tx), (_, r, t)| (rx.saturating_add(*r), tx.saturating_add(*t)))
 }
 
 /// `(name, rx bytes, tx bytes)` for each interface in /proc/net/dev.
@@ -594,10 +343,6 @@ const TUNNEL_TYPES: &[&str] = &["65534", "768", "769", "776", "778", "823"];
 /// and are left to [`SKIP_IFACES`].
 const TUNNEL_DEVTYPES: &[&str] = &["DEVTYPE=vxlan", "DEVTYPE=geneve"];
 
-/// Devices that relay their ports' bytes and carry none of their own. Named in
-/// `uevent` whether or not a port is attached, unlike the `lower_*` link, so an
-/// LXD bridge whose last container has stopped stays out rather than joining
-/// the sum with its lifetime counter.
 const STACKED_DEVTYPES: &[&str] = &["DEVTYPE=bridge", "DEVTYPE=bond"];
 
 /// Whether the kernel shows this interface's bytes counted on another one,
@@ -1022,7 +767,7 @@ fn os_pretty_name() -> String {
 
 /// The virtualization this system runs under, `none` on bare metal. A
 /// container is named rather than the machine whose kernel it shares.
-fn virtualization() -> String {
+pub(crate) fn virtualization() -> String {
     let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
     container(Path::new("/"), &mounts)
         .or_else(|| hypervisor().map(Into::into))
@@ -1130,6 +875,7 @@ fn platform_hypervisor() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collect::{busy_percent, is_public, pick, totals};
 
     /// A path under the temp directory, cleared of whatever a killed run under
     /// the same PID left there, and removed with everything in it when dropped,
@@ -1206,8 +952,6 @@ mod tests {
         assert_eq!(busy_percent((1000, 925), (1100, 1025)), 0.0, "a fully idle interval is 0% busy");
         // A counter that moved backwards indicates a reboot, not 100% busy.
         assert_eq!(busy_percent((1000, 925), (500, 400)), 0.0);
-        // The first call has no baseline, so it reports 0.
-        assert_eq!(Collector::default().cpu_percent(), 0.0);
     }
 
     #[test]
@@ -1244,9 +988,9 @@ mod tests {
     }
 
     /// Totals over constructed /proc/net/dev text, with no sysfs to consult.
-    fn sum(dev: &str, ifaces: &Ifaces) -> (u64, u64) {
+    fn sum(dev: &str, ifaces: &crate::collect::Ifaces) -> (u64, u64) {
         totals(
-            &net_dev(dev).filter(|(n, ..)| ifaces.counts(Path::new("/nonexistent"), n)).collect::<Vec<_>>(),
+            &net_dev(dev).filter(|(n, ..)| ifaces.counts(n)).collect::<Vec<_>>(),
         )
     }
 
@@ -1277,7 +1021,7 @@ mod tests {
              eth0.100: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n\
               vlan100: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n\
             pppoe-wan: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n";
-        assert_eq!(sum(dev, &Ifaces::default()), (1000, 2000));
+        assert_eq!(sum(dev, &crate::collect::Ifaces::default()), (1000, 2000));
     }
 
     /// The two questions asked of an interface name, and why one list cannot
@@ -1408,7 +1152,7 @@ mod tests {
                  eth1.7: 500 1 0 0 0 0 0 0 30 2 0 0 0 0 0 0\n\
               pppoe-wan: 1000 1 0 0 0 0 0 0 52 2 0 0 0 0 0 0\n\
                   vmbr0: 7 1 0 0 0 0 0 0 9 2 0 0 0 0 0 0\n";
-        let with = |spec: &str| sum(dev, &Ifaces::parse(spec).unwrap());
+        let with = |spec: &str| sum(dev, &crate::collect::Ifaces::parse(spec).unwrap());
         assert_eq!(with(""), (1058, 1060), "by default both real ports count the forwarded bytes");
         assert_eq!(with("pppoe-wan"), (1000, 52), "a listed interface counts though it is stacked");
         assert_eq!(with("vmbr0"), (7, 9));
@@ -1419,7 +1163,7 @@ mod tests {
 
         // Each would count nothing, everything, or not what it says.
         for bad in ["eth0 eth1", "-", "eth0,-", "--eth0"] {
-            assert!(Ifaces::parse(bad).is_err(), "{bad:?} must be refused");
+            assert!(crate::collect::Ifaces::parse(bad).is_err(), "{bad:?} must be refused");
         }
     }
 
@@ -1429,21 +1173,8 @@ mod tests {
     /// carries no meaning.
     #[test]
     fn the_report_names_the_filter_in_force() {
-        let ifaces = Ifaces::parse(" wan , -eth0 , lan ,").unwrap();
-        assert_eq!(Collector::new(ifaces).collect().iface, "wan,-eth0,lan");
-    }
-
-    /// Any change to which interfaces are summed, within one boot, must make the
-    /// hub re-baseline rather than book the difference between two sums: a
-    /// device the rules reclassify, a changed `--iface`.
-    #[test]
-    fn the_epoch_changes_whenever_the_summed_set_does() {
-        let e = |names: &[&str]| epoch("boot", names.iter().copied());
-        assert!(e(&["eth0"]).starts_with("boot/"), "a reboot still changes it");
-        assert_ne!(e(&["eth0"]), e(&["eth0", "lxdbr0"]));
-        assert_ne!(e(&["eth0"]), e(&["eth1"]));
-        assert_ne!(e(&["eth0"]), e(&[]));
-        assert_eq!(e(&["eth1", "eth0"]), e(&["eth0", "eth1"]), "listing order is not a different set");
+        let ifaces = crate::collect::Ifaces::parse(" wan , -eth0 , lan ,").unwrap();
+        assert_eq!(crate::collect::Collector::new(ifaces).collect().iface, "wan,-eth0,lan");
     }
 
     #[test]
@@ -1514,51 +1245,6 @@ mod tests {
         assert_eq!(pick(&held, &[]), ("10.0.0.2".to_owned(), "2001:db8::2".to_owned()));
     }
 
-    #[test]
-    fn only_globally_routable_addresses_count_as_public() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        for s in [
-            "10.0.0.1",
-            "172.16.0.1",
-            "192.168.1.1",
-            "100.64.0.1",
-            "100.127.255.1",
-            "127.0.0.1",
-            "169.254.1.1",
-            "0.0.0.1",
-            "192.0.0.4",
-            "198.18.0.1",
-            "198.19.255.1",
-            "224.0.0.1",
-            "fd42::1",
-            "fc00::1",
-            "fe80::1",
-            "::1",
-        ] {
-            assert!(!is_public(ip(s)), "{s}");
-        }
-        for s in
-            ["1.1.1.1", "100.128.0.1", "198.20.0.1", "192.0.1.1", "223.5.5.5", "2401:b60:1c::5", "3fff::1"]
-        {
-            assert!(is_public(ip(s)), "{s}");
-        }
-    }
-
-    #[test]
-    fn net_rate_counts_each_interface_against_its_own_last_reading() {
-        let mut c = Collector::default();
-        let t0 = Instant::now();
-        let at = |secs| t0 + std::time::Duration::from_secs(secs);
-        assert_eq!(c.net_rate(&[("eth0", 1000, 2000)], t0), (0, 0));
-        assert_eq!(c.net_rate(&[("eth0", 1200, 2400)], at(2)), (100, 200));
-        // Counter restarted: no negative value, no spurious spike.
-        assert_eq!(c.net_rate(&[("eth0", 50, 60)], at(4)), (0, 0));
-        // An interface joined with its lifetime counter: not a burst of
-        // traffic, and the others keep their rate.
-        assert_eq!(c.net_rate(&[("eth0", 250, 460), ("eth1", 9_000_000, 9_000_000)], at(6)), (100, 200));
-        assert_eq!(c.net_rate(&[("eth0", 450, 860), ("eth1", 9_000_200, 9_000_400)], at(8)), (200, 400));
-    }
-
     /// Two independent guards reject a mount: its filesystem type, and whether
     /// its source looks like a device. Most entries trip both, so the table
     /// includes a line that only one of them catches.
@@ -1621,7 +1307,7 @@ mod tests {
 
     #[test]
     fn real_host_collection_is_sane() {
-        let mut c = Collector::default();
+        let mut c = crate::collect::Collector::default();
         let f = c.facts();
         assert!(!f.hostname.is_empty() && f.cpu_cores >= 1 && c.capacities()[0].1 > 0);
         // A session sends the facts again whenever they differ, so a field that
@@ -1664,6 +1350,7 @@ mod tests {
 #[cfg(test)]
 mod crosscheck {
     use super::*;
+    use crate::collect::Collector;
 
     /// The accuracy rule, checked against the tools it names. Constructed /proc
     /// text can only show that the arithmetic is right; it cannot show that the

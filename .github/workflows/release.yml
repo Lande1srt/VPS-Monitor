@@ -19,11 +19,20 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # The hub is Linux-only (runs under systemd/OpenRC); the Windows leg builds
+    # only the agent, which is why the matrix has three targets but the hub
+    # build step is guarded by `matrix.os == 'ubuntu-latest'`.
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
       matrix:
-        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     # Every matrix leg computes the same values from the same commit, so which
     # leg the runner picks them from does not matter.
     outputs:
@@ -42,6 +51,7 @@ jobs:
       # that must enumerate every file that can affect a build.
       - if: startsWith(github.ref, 'refs/tags/')
         id: versions
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -87,7 +97,7 @@ jobs:
       # the build-and-sign path, which skipping would hollow out.
 
       - uses: actions/setup-node@v7
-        if: steps.versions.outputs.HUB_INHERIT != '1'
+        if: matrix.os == 'ubuntu-latest' && steps.versions.outputs.HUB_INHERIT != '1'
         with:
           node-version: 24
           cache: npm
@@ -96,12 +106,13 @@ jobs:
             hub/web-site/package-lock.json
 
       # Required before cargo: rust-embed packs both dist/ trees into the hub.
-      # Skipped with the hub build itself when the hub is inherited.
+      # Skipped with the hub build itself when the hub is inherited, and on the
+      # Windows leg, which builds only the agent and never embeds a frontend.
       - run: npm ci && npm run build
-        if: steps.versions.outputs.HUB_INHERIT != '1'
+        if: matrix.os == 'ubuntu-latest' && steps.versions.outputs.HUB_INHERIT != '1'
         working-directory: hub/web-admin
       - run: npm ci && npm run build
-        if: steps.versions.outputs.HUB_INHERIT != '1'
+        if: matrix.os == 'ubuntu-latest' && steps.versions.outputs.HUB_INHERIT != '1'
         working-directory: hub/web-site
 
       - uses: dtolnay/rust-toolchain@stable
@@ -112,27 +123,38 @@ jobs:
       # toolchain, so both architectures come off one x86_64 runner. ring (used
       # by rustls) and rusqlite's bundled SQLite both compile under it.
       - run: cargo install --locked cross
-        if: steps.versions.outputs.HUB_INHERIT != '1' || steps.versions.outputs.AGENT_INHERIT != '1'
+        if: matrix.os == 'ubuntu-latest' && (steps.versions.outputs.HUB_INHERIT != '1' || steps.versions.outputs.AGENT_INHERIT != '1')
       - run: cross build --release --locked --target ${{ matrix.target }}
-        if: steps.versions.outputs.HUB_INHERIT != '1'
+        if: matrix.os == 'ubuntu-latest' && steps.versions.outputs.HUB_INHERIT != '1'
         working-directory: hub
       - run: cross build --release --locked --target ${{ matrix.target }}
-        if: steps.versions.outputs.AGENT_INHERIT != '1'
+        if: matrix.os == 'ubuntu-latest' && steps.versions.outputs.AGENT_INHERIT != '1'
+        working-directory: agent
+      # The Windows leg builds natively: cross cannot target MSVC, and the hub
+      # runs only on Linux, so this step is agent-only and guarded to windows.
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+        if: matrix.os == 'windows-latest' && steps.versions.outputs.AGENT_INHERIT != '1'
         working-directory: agent
 
       - name: collect hub
-        if: steps.versions.outputs.HUB_INHERIT != '1'
+        if: matrix.os == 'ubuntu-latest' && steps.versions.outputs.HUB_INHERIT != '1'
+        shell: bash
         run: |
           mkdir -p dist
           cp "hub/target/${{ matrix.target }}/release/probe-hub" \
              "dist/probe-hub-${{ matrix.target }}"
       - name: collect agent
         if: steps.versions.outputs.AGENT_INHERIT != '1'
+        shell: bash
         run: |
           mkdir -p dist
-          cp "agent/target/${{ matrix.target }}/release/probe-agent" \
-             "dist/probe-agent-${{ matrix.target }}"
+          # The Windows target emits probe-agent.exe; the hub relayer asks for
+          # probe-agent-x86_64-pc-windows-msvc.exe, so the extension is part of
+          # the release asset name, not a build artefact.
+          cp "agent/target/${{ matrix.target }}/release/probe-agent${{ matrix.target == 'x86_64-pc-windows-msvc' && '.exe' || '' }}" \
+             "dist/probe-agent-${{ matrix.target }}${{ matrix.target == 'x86_64-pc-windows-msvc' && '.exe' || '' }}"
       - name: collect
+        shell: bash
         run: |
           mkdir -p dist
           # A release may inherit both components and build nothing. The
@@ -175,7 +197,7 @@ jobs:
           printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
           printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/pub.pem"
           shopt -s nullglob
-          for b in dist/probe-hub-*-musl dist/probe-agent-*-musl; do
+          for b in dist/probe-hub-*-musl dist/probe-agent-*-musl dist/probe-agent-*-msvc.exe; do
             openssl pkeyutl -sign -inkey "$RUNNER_TEMP/key.pem" -rawin -in "$b" -out "$b.sig"
             openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin \
               -in "$b" -sigfile "$b.sig"
@@ -184,7 +206,7 @@ jobs:
           SIGNING_KEY: ${{ secrets.AGENT_SIGNING_KEY }}
           PUBLIC_KEY: |
             -----BEGIN PUBLIC KEY-----
-            MCowBQYDK2VwAyEAEWjdds49q97yv3/zWLQLMe6/A7PvK+/e4NZq8eXO+o8=
+            MCowBQYDK2VwAyEAm3XowEmz3H9h3tPrpgmBlJcZjNrJpDzixNDMq4oKSKI=
             -----END PUBLIC KEY-----
 
       # A manual dispatch builds and signs the binaries; only a tag publishes, so
@@ -215,7 +237,7 @@ jobs:
             gh release download "$PREV_TAG" -p 'probe-hub-*-musl*' -D dist/ --clobber
           fi
           if [ "$AGENT_INHERIT" = 1 ]; then
-            gh release download "$PREV_TAG" -p 'probe-agent-*-musl*' -D dist/ --clobber
+            gh release download "$PREV_TAG" -p 'probe-agent-*-musl*' -p 'probe-agent-*-msvc.exe*' -D dist/ --clobber
           fi
           # 2) Changed components are in dist/ already, built and signed above.
           # 3) versions.json, from the manifests alone, plus the tag: the two
@@ -229,7 +251,8 @@ jobs:
           # 4) The sums cover every binary this release ships, inherited ones
           #    included.
           cp hub/install-hub.sh dist/
-          (cd dist && sha256sum probe-hub-*-musl probe-agent-*-musl install-hub.sh > sha256sums.txt)
+          cp hub/install-agent.ps1 dist/
+          (cd dist && sha256sum probe-hub-*-musl probe-agent-*-musl probe-agent-*-msvc.exe install-hub.sh install-agent.ps1 > sha256sums.txt)
           # 5) One create, once every asset is in place.
           gh release create "$GITHUB_REF_NAME" \
             dist/probe-hub-* dist/probe-agent-* dist/install-hub.sh dist/sha256sums.txt \

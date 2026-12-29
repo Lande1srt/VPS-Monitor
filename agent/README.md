@@ -1,13 +1,13 @@
 # probe-agent
 
-[vps-probe](https://github.com/imlilian/vps-probe) 的 Linux agent。采集本机指标，经 WebSocket 上报 hub。
+[VPS-Monitor](https://github.com/Lande1srt/VPS-Monitor)（fork 自 [imlilian/vps-probe](https://github.com/imlilian/vps-probe)，原作者 imlilian）的 Linux / Windows agent。采集本机指标，经 WebSocket 上报 hub。
 
 静态链接单文件，无运行时依赖，常驻内存数 MB。
 
 ## 特性
 
-- 直接读 `/proc`、`/sys/class/net` 与 `statvfs`，不依赖 sysinfo
-- 内存对齐 `free(1)` 的 used 列，磁盘对齐 `df(1)` 的 Used 列
+- Linux 直接读 `/proc`、`/sys/class/net` 与 `statvfs`；Windows 走 Win32 API（`GetIfTable2`、`SIO_TCP_INFO` 等），都不依赖 sysinfo
+- 内存对齐 `free(1)` 的 used 列，磁盘对齐 `df(1)` 的 Used 列（Windows 用 `GetPerformanceInfo` / `GetDiskFreeSpaceExW` 同口径）
 - 无状态：不写文件，不保存跨重启的数据，流量累加由 hub 负责
 - token 走 `Authorization` 头，不进反向代理的 access log
 - 非回环地址拒绝明文 `ws://`
@@ -24,6 +24,15 @@ curl -fsSL https://your-hub/install-agent.sh | sh -s -- --server https://your-hu
 `/opt/probe/agent.env`（0600）——和 hub 同一个目录，那台机器上只有这一处要看。服务账号是
 `probe-agent`（系统账号，无 home、nologin），跟服务名一致；hub 那台机器上是 `probe-hub` 和
 `probe-agent` 两个账号，agent 读不到 hub 的数据库。
+
+Windows 节点走 hub 的 PowerShell 安装器（同样由 hub 验签后转发二进制，节点只连 hub）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://your-hub/install-agent.ps1 | iex" -Server https://your-hub -Token <token>
+```
+
+二进制装到 `C:\Program Files\probe\probe-agent.exe`，token 写旁边的 `agent.env`，注册为
+`probe-agent` Windows 服务（以 `--service` 启动，控制处理器收到停止信号后在两次上报之间退出）。
 
 ## 运行
 
@@ -59,7 +68,7 @@ probe-agent --server https://your-hub --token <token>
 
 ## 上报字段
 
-`src/collect.rs` 中的 `Facts` 与 `Metrics` 两个 struct 直接序列化为线上 JSON，是字段的权威定义。
+`src/collect/` 中的 `Facts` 与 `Metrics` 两个 struct 直接序列化为线上 JSON，是字段的权威定义。
 
 - **`Facts`** 连接时上报一次：主机名、系统、内核、架构、虚拟化类型、CPU 型号与核数、内存与磁盘总量、本机 IPv4 / IPv6（每族一个，公网地址优先；IPv6 不取临时地址和已废弃地址）
 - **`Metrics`** 每 `--interval` 秒上报：CPU、负载、内存、swap、磁盘、网卡收发速率与内核累计计数器、TCP / UDP 连接数、进程数、运行时间
@@ -73,11 +82,12 @@ probe-agent --server https://your-hub --token <token>
 连接 hub 时逐个尝试解析出的地址，除最后一个外每个限 5 秒。网卡上只有内网 IPv4（NAT）时先连 hub 的
 IPv4：NAT 的公网地址不在网卡上，hub 只有看到一条 IPv4 连接才知道它。
 
-线上协议以 `src/collect.rs` 的 `Facts` / `Metrics` 为准，hub 侧对应 `hub/src/api.rs` 的公开指标白名单。
+线上协议以 `src/collect/` 的 `Facts` / `Metrics` 为准，hub 侧对应 `hub/src/api.rs` 的公开指标白名单。
 
 ## 构建
 
-需要 Rust stable。
+需要 Rust stable。Linux 目标需 musl 工具链，Windows 目标用 MSVC（默认 host 即
+`x86_64-pc-windows-msvc`）。
 
 ```bash
 cargo build --release
@@ -85,7 +95,8 @@ cargo test
 cargo clippy --all-targets
 ```
 
-发布产物为 musl 静态链接二进制，推送 `v*` tag 由 `.github/workflows/release.yml` 构建。
+发布产物：Linux 为 musl 静态链接二进制（x86_64 / aarch64），Windows 为
+`x86_64-pc-windows-msvc` 可执行文件，推送 `v*` tag 由 `.github/workflows/release.yml` 构建。
 
 ## 许可
 

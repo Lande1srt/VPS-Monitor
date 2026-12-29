@@ -2,6 +2,9 @@
 
 mod collect;
 
+#[cfg(target_os = "windows")]
+mod service;
+
 use std::time::Duration;
 
 // Shares the clock `tokio::time::timeout` and `sleep` read, so deadline
@@ -28,6 +31,9 @@ struct Args {
     /// Permits plain HTTP to a hub reached at ip:port with no TLS in front.
     /// Off by default: the token would otherwise travel in the clear.
     insecure: bool,
+    /// Run as a Windows service rather than in the foreground.
+    #[cfg(target_os = "windows")]
+    service: bool,
 }
 
 fn usage() -> ! {
@@ -51,6 +57,8 @@ fn usage() -> ! {
 
 fn parse_args() -> Result<Args> {
     let (mut server, mut token, mut interval, mut iface, mut insecure) = (None, None, 1u64, None, false);
+    #[cfg(target_os = "windows")]
+    let mut service = false;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| usage());
@@ -60,6 +68,8 @@ fn parse_args() -> Result<Args> {
             "--interval" => interval = value().parse().unwrap_or_else(|_| usage()),
             "--iface" => iface = Some(value()),
             "--insecure" => insecure = true,
+            #[cfg(target_os = "windows")]
+            "--service" => service = true,
             "-h" | "--help" => usage(),
             "-V" | "--version" => {
                 println!("probe-agent {}", env!("CARGO_PKG_VERSION"));
@@ -72,7 +82,15 @@ fn parse_args() -> Result<Args> {
     let token = token.or_else(|| std::env::var("PROBE_TOKEN").ok()).unwrap_or_else(|| usage());
     let iface = iface.or_else(|| std::env::var("PROBE_IFACE").ok()).unwrap_or_default();
     let ifaces = collect::Ifaces::parse(&iface).map_err(anyhow::Error::msg)?;
-    Ok(Args { server, token, interval: interval.clamp(1, 3600), ifaces, insecure })
+    Ok(Args {
+        server,
+        token,
+        interval: interval.clamp(1, 3600),
+        ifaces,
+        insecure,
+        #[cfg(target_os = "windows")]
+        service,
+    })
 }
 
 /// `https://host/path` -> `wss://host/path/api/agent/ws`. The token travels in
@@ -197,15 +215,94 @@ fn remaining(last_frame: Instant) -> Duration {
     HUB_SILENCE.saturating_sub(last_frame.elapsed())
 }
 
+async fn run(args: Args) -> Result<()> {
+    let url = ws_url(&args.server, args.insecure)?;
+    #[cfg(target_os = "linux")]
+    report_mounts();
+    let mut collector = Collector::new(args.ifaces);
+    // Reported once at startup: an interface summed twice otherwise shows only
+    // as a total twice the real one. One listed in --iface but absent here,
+    // such as a PPPoE link not yet dialled, is counted once it appears.
+    let counted = collector.counted_ifaces();
+    eprintln!(
+        "counting traffic on: {}",
+        if counted.is_empty() { "none".to_owned() } else { counted.join(" ") }
+    );
+    let mut wait = 0u64;
+
+    loop {
+        // A Windows service stops between sessions: the control handler sets a
+        // flag this loop checks, rather than killing a report mid-write.
+        #[cfg(target_os = "windows")]
+        if crate::service::stopped() {
+            return Ok(());
+        }
+        // Set by `session` once the handshake completes, so a connect that
+        // never finished cannot pass its CONNECT_DEADLINE off as a session
+        // that ran. `None` means never connected, which keeps the backoff
+        // doubling.
+        let mut connected = None;
+        if let Err(e) = session(&url, &args.token, &mut collector, args.interval, &mut connected).await {
+            eprintln!("session ended: {e:#}");
+        }
+        wait = reconnect_wait(wait, connected.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    run(parse_args()?).await
+}
+
+#[cfg(target_os = "windows")]
+fn main() -> Result<()> {
     let args = parse_args()?;
-    let url = ws_url(&args.server, args.insecure)?;
-    // Reported once at startup. install-agent.sh hardens this unit with
-    // ProtectHome=yes and a user of its own, which keep some disks out of the
-    // totals. The unit file owns that decision, but the discrepancy must not go
-    // unreported. PID 1's table names every disk the sandbox hides; where /proc
-    // hides PID 1, this namespace's own table still shows a covered /home.
+    if args.service {
+        load_env_file();
+        crate::service::run()
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        rt.block_on(run(args))
+    }
+}
+
+/// Reads `agent.env` (next to the executable, or at `PROBE_ENV`) into the
+/// environment, so a Windows service started without command-line arguments
+/// still finds `--server` and `--token` through the `PROBE_*` variables
+/// [`parse_args`] already reads. The file is `KEY=VALUE` lines; existing
+/// variables win, so a shell can override the file.
+#[cfg(target_os = "windows")]
+fn load_env_file() {
+    let path = std::env::var_os("PROBE_ENV")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_exe().ok().map(|p| p.with_file_name("agent.env")))
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData\probe\agent.env"));
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let (key, value) = (key.trim(), value.trim());
+            if std::env::var_os(key).is_none() {
+                std::env::set_var(key, value);
+            }
+        }
+    }
+}
+
+/// Reported once at startup, Linux only. install-agent.sh hardens this unit
+/// with ProtectHome=yes and a user of its own, which keep some disks out of the
+/// totals. The unit file owns that decision, but the discrepancy must not go
+/// unreported. PID 1's table names every disk the sandbox hides; where /proc
+/// hides PID 1, this namespace's own table still shows a covered /home.
+#[cfg(target_os = "linux")]
+fn report_mounts() {
     let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
     match std::fs::read_to_string("/proc/1/mounts") {
         Ok(host) => {
@@ -221,29 +318,6 @@ async fn main() -> Result<()> {
     }
     for (mount, e) in collect::unreadable_mounts(&mounts) {
         eprintln!("{mount} cannot be read ({e}) and is not counted toward disk totals");
-    }
-    let mut collector = Collector::new(args.ifaces);
-    // Reported once at startup: an interface summed twice otherwise shows only
-    // as a total twice the real one. One listed in --iface but absent here,
-    // such as a PPPoE link not yet dialled, is counted once it appears.
-    let counted = collector.counted_ifaces();
-    eprintln!(
-        "counting traffic on: {}",
-        if counted.is_empty() { "none".to_owned() } else { counted.join(" ") }
-    );
-    let mut wait = 0u64;
-
-    loop {
-        // Set by `session` once the handshake completes, so a connect that
-        // never finished cannot pass its CONNECT_DEADLINE off as a session
-        // that ran. `None` means never connected, which keeps the backoff
-        // doubling.
-        let mut connected = None;
-        if let Err(e) = session(&url, &args.token, &mut collector, args.interval, &mut connected).await {
-            eprintln!("session ended: {e:#}");
-        }
-        wait = reconnect_wait(wait, connected.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
-        tokio::time::sleep(Duration::from_secs(wait)).await;
     }
 }
 
@@ -655,12 +729,25 @@ fn respawn_ping_tasks(
 /// deadline governs an entire dial.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_millis(3000);
 
-/// The kernel's initial SYN retransmit timer.
+/// The kernel's initial SYN retransmit timer (Linux).
 ///
 /// An elapsed at or past it means the handshake needed that retransmit, so the
 /// wait is the timer's, not the link's. Reading it this way needs no
-/// `TCP_INFO` and no privilege.
+/// `TCP_INFO` and no privilege. Windows reads the retransmit count straight off
+/// the socket through `SIO_TCP_INFO`, so this timer has no Windows meaning.
+#[cfg(target_os = "linux")]
 const SYN_RTO: Duration = Duration::from_millis(1000);
+
+/// The minimum budget left below which the next address is not tried.
+///
+/// On Linux this is [`SYN_RTO`]: less than one retransmit's wait can only
+/// manufacture a loss. On Windows the retransmit is read from the socket
+/// directly, so only a sliver is reserved to keep a connect that would outrun
+/// the budget from starting.
+#[cfg(target_os = "linux")]
+const MIN_ATTEMPT: Duration = SYN_RTO;
+#[cfg(target_os = "windows")]
+const MIN_ATTEMPT: Duration = Duration::from_millis(100);
 
 /// How many of a name's addresses one probe attempts.
 ///
@@ -689,11 +776,59 @@ enum Sample {
 /// [`SYN_RTO`] carries the timer rather than the path: subtracting it leaves
 /// the round trip. Under it, the handshake finished on the first SYN and the
 /// elapsed time is the round trip.
+#[cfg(target_os = "linux")]
 fn classify(elapsed: Duration) -> (i32, bool) {
     let millis = |d: Duration| d.as_millis().min(i32::MAX as u128) as i32;
     match elapsed.checked_sub(SYN_RTO) {
         Some(rtt) => (millis(rtt), true),
         None => (millis(elapsed), false),
+    }
+}
+
+/// Maps a completed handshake to `(rtt, retx)` for the platform at hand.
+///
+/// Linux derives the retransmit from the elapsed time against [`SYN_RTO`];
+/// Windows asks the socket for its SYN-retransmit count via `SIO_TCP_INFO`, so
+/// the elapsed time is the round trip untouched.
+#[cfg(target_os = "linux")]
+fn classify_handshake(_stream: &TcpStream, elapsed: Duration) -> (i32, bool) {
+    classify(elapsed)
+}
+
+#[cfg(target_os = "windows")]
+fn classify_handshake(stream: &TcpStream, elapsed: Duration) -> (i32, bool) {
+    let millis = |d: Duration| d.as_millis().min(i32::MAX as u128) as i32;
+    (millis(elapsed), syn_retrans(stream) > 0)
+}
+
+/// The SYN-retransmit count of a just-connected socket, read through
+/// `SIO_TCP_INFO` (Windows 10 1703 / Server 2016 and later). A count above
+/// zero means the handshake needed at least one retransmit.
+#[cfg(target_os = "windows")]
+fn syn_retrans(stream: &TcpStream) -> u8 {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{SIO_TCP_INFO, TCP_INFO_v0, WSAIoctl, SOCKET};
+
+    unsafe {
+        let socket = SOCKET(stream.as_raw_socket() as usize);
+        let mut info = TCP_INFO_v0::default();
+        let mut returned = 0u32;
+        let ok = WSAIoctl(
+            socket,
+            SIO_TCP_INFO,
+            None,
+            0,
+            Some(&mut info as *mut TCP_INFO_v0 as *mut core::ffi::c_void),
+            std::mem::size_of::<TCP_INFO_v0>() as u32,
+            &mut returned,
+            None,
+            None,
+        );
+        if ok == 0 {
+            info.SynRetrans
+        } else {
+            0
+        }
     }
 }
 
@@ -751,13 +886,13 @@ async fn handshake(addresses: impl Iterator<Item = std::net::SocketAddr>, deadli
     let mut skipped = None;
     for address in addresses.take(MAX_PING_ADDRS) {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining < SYN_RTO {
+        if remaining < MIN_ATTEMPT {
             break;
         }
         let started = Instant::now();
         match tokio::time::timeout(remaining, TcpStream::connect(address)).await {
-            Ok(Ok(_)) => {
-                let (rtt, retx) = classify(started.elapsed());
+            Ok(Ok(stream)) => {
+                let (rtt, retx) = classify_handshake(&stream, started.elapsed());
                 return Sample::Answered { rtt, retx };
             }
             // A named local failure is no sample; anything else (the kernel's
@@ -782,6 +917,7 @@ async fn handshake(addresses: impl Iterator<Item = std::net::SocketAddr>, deadli
 /// No route, a full socket table and a dead name are the same kind of local
 /// verdict. None of them says anything about loss, so none may be recorded as
 /// a reading.
+#[cfg(target_os = "linux")]
 fn local_failure(error: &std::io::Error) -> Option<&'static str> {
     use rustix::io::Errno;
     let errno = Errno::from_raw_os_error(error.raw_os_error()?);
@@ -789,6 +925,19 @@ fn local_failure(error: &std::io::Error) -> Option<&'static str> {
         Errno::CONNREFUSED => Some("the port refuses connections"),
         Errno::NETUNREACH | Errno::HOSTUNREACH => Some("no route to the target"),
         Errno::MFILE | Errno::NFILE => Some("out of file descriptors"),
+        _ => None,
+    }
+}
+
+/// Windows connect errors that mean the SYN never reached the wire, named by
+/// Winsock error code (WSAECONNREFUSED 10061, WSAEHOSTUNREACH 10065,
+/// WSAENETUNREACH 10051, WSAEMFILE 10024, WSAENOBUFS 10055).
+#[cfg(target_os = "windows")]
+fn local_failure(error: &std::io::Error) -> Option<&'static str> {
+    match error.raw_os_error()? {
+        10061 => Some("the port refuses connections"),
+        10065 | 10051 => Some("no route to the target"),
+        10024 | 10055 => Some("out of socket buffers"),
         _ => None,
     }
 }
@@ -909,7 +1058,18 @@ mod tests {
             matches!(tcp_ping("127.0.0.1:99999").await, Sample::Skipped(_)),
             "an unresolvable name is not a loss"
         );
+    }
 
+    /// The refusal path across several addresses, Linux only: Windows does not
+    /// reliably refuse a loopback connect to a closed port once several such
+    /// connects have run in the same process, so the sequence cannot be
+    /// asserted there.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn refusals_advance_and_end_as_skipped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
         // First address dead: a dual-stack target on a host whose v6 goes
         // nowhere. The probe advances rather than reporting it unreachable.
         let dead: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
@@ -930,6 +1090,7 @@ mod tests {
 
     /// The classification contract in one place: a retransmitted handshake has
     /// the kernel's timer deducted, an ordinary one is reported as it stands.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_retransmitted_handshake_has_the_kernels_timer_deducted() {
         // The observed signature: 1168..1194ms on a link whose round trip is
@@ -948,6 +1109,7 @@ mod tests {
     /// recoverable event as a loss -- the reading this release exists to
     /// correct. It must also stop short of the second retransmit (1s + 2s),
     /// which is what keeps the outcome three-state.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_handshake_deadline_spans_the_first_syn_retransmit_and_not_the_second() {
         assert!(
@@ -1002,7 +1164,9 @@ mod tests {
     /// A listener whose accept queue is full drops further SYNs rather than
     /// refusing them: a black hole on loopback. The clock is paused, so the
     /// fallback deadline elapses as soon as nothing else can progress, while
-    /// without it the connect would wait out the kernel's SYN retries.
+    /// without it the connect would wait out the kernel's SYN retries. Windows
+    /// refuses instead of dropping, so this is a Linux-only behaviour.
+    #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn a_black_holed_address_gives_way_to_the_next_within_the_fallback() {
         let hole = tokio::net::TcpSocket::new_v4().unwrap();

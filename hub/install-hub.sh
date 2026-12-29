@@ -1,7 +1,7 @@
 #!/bin/sh
 # probe hub installer.
 #
-#   curl -fsSL https://github.com/imlilian/vps-probe/releases/latest/download/install-hub.sh -o install-hub.sh
+#   curl -fsSL https://github.com/Lande1srt/VPS-Monitor/releases/latest/download/install-hub.sh -o install-hub.sh
 #   chmod +x install-hub.sh
 #   sudo ./install-hub.sh
 #
@@ -14,7 +14,7 @@ set -eu
 # Debian does not set it.
 PATH="$PATH:/usr/sbin:/sbin"
 
-REPO="imlilian/vps-probe"
+REPO="Lande1srt/VPS-Monitor"
 # Where the binary and its signature are published. One line, and `--release-base`
 # moves it: a mirror only has to serve the same file names under <base>/, which is
 # what a relocated repository or a company-internal copy amounts to. Re-running
@@ -63,7 +63,7 @@ SOURCE=""
 # that hands out agents to the whole fleet. A signature cannot be replaced
 # without the key.
 PUBKEY="-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAEWjdds49q97yv3/zWLQLMe6/A7PvK+/e4NZq8eXO+o8=
+MCowBQYDK2VwAyEAm3XowEmz3H9h3tPrpgmBlJcZjNrJpDzixNDMq4oKSKI=
 -----END PUBLIC KEY-----"
 
 # ---- ui ----

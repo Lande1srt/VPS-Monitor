@@ -1,4 +1,8 @@
-# vps-probe
+# VPS-Monitor
+
+> fork 自 [imlilian/vps-probe](https://github.com/imlilian/vps-probe)（原作者 imlilian），
+> 保留原功能、源码署名与原作者信息，在此基础上二次开发：新增 Windows agent 支持，
+> 发布地址指向本仓库。
 
 轻量 VPS 监控：一个 hub 管一队节点，附带管理后台与公开状态页。Rust + SQLite，
 单个静态链接二进制，无运行时依赖，常驻内存数 MB。
@@ -8,7 +12,7 @@
 - 自托管，数据在自己手里；节点只需要能访问 hub
 
 ```
-probe-agent (Linux)  ──WebSocket / JSON-RPC 2.0──▶  probe-hub (axum + SQLite)  ──▶  后台 + 状态页
+probe-agent (Linux / Windows)  ──WebSocket / JSON-RPC 2.0──▶  probe-hub (axum + SQLite)  ──▶  后台 + 状态页
 ```
 
 具体口径与设计取舍（延迟三口径、登录方式、通知、健康检查、发布源与安全）见
@@ -20,8 +24,9 @@ probe-agent (Linux)  ──WebSocket / JSON-RPC 2.0──▶  probe-hub (axum + 
 |---|---|
 | `hub/` | hub：后台、API、公开页宿主（Rust + axum + SQLite） |
 | `hub/install-hub.sh` | hub 安装器（随 release 发布，本地这份用于开发时试跑） |
-| `hub/install-agent.sh` | agent 安装器，由 hub 对外分发 |
-| `agent/` | Linux 采集端（musl 静态二进制，WebSocket + JSON-RPC 2.0 上报） |
+| `hub/install-agent.sh` | Linux agent 安装器，由 hub 对外分发 |
+| `hub/install-agent.ps1` | Windows agent 安装器，由 hub 对外分发 |
+| `agent/` | Linux / Windows 采集端（WebSocket + JSON-RPC 2.0 上报） |
 | `hub/web-admin/` | 管理后台前端（Vite + React），构建期嵌入 hub |
 | `hub/web-site/` | 公开状态页（Vite + React），构建期嵌入 hub |
 | `scripts/` | `release.sh` 版本号 bump、`mirror.sh` 自建发布源镜像 |
@@ -31,7 +36,7 @@ probe-agent (Linux)  ──WebSocket / JSON-RPC 2.0──▶  probe-hub (axum + 
 ## 安装 hub
 
 ```sh
-curl -fsSL https://github.com/imlilian/vps-probe/releases/latest/download/install-hub.sh -o install-hub.sh
+curl -fsSL https://github.com/Lande1srt/VPS-Monitor/releases/latest/download/install-hub.sh -o install-hub.sh
 sudo sh install-hub.sh
 ```
 
@@ -61,7 +66,7 @@ sudo sh install-hub.sh --help               # 全部参数
 但安装器不自我替换，**升级前先重新取一份**，否则 `--upgrade` 会拒绝执行：
 
 ```sh
-curl -fsSL https://github.com/imlilian/vps-probe/releases/latest/download/install-hub.sh -o install-hub.sh
+curl -fsSL https://github.com/Lande1srt/VPS-Monitor/releases/latest/download/install-hub.sh -o install-hub.sh
 sudo sh install-hub.sh --upgrade
 ```
 
@@ -98,6 +103,17 @@ curl -fsSL https://your-hub/install-agent.sh | sh -s -- --uninstall
 `install-agent.sh --help` 列全部参数（`--register` 用注册密钥换 token、`--iface` 选网卡、
 `--interval` 调上报间隔、`--insecure` 允许明文 `http://`）。
 
+Windows 节点沿用同样的 hub 转发方式（节点只连 hub，hub 验签后转发二进制），换成
+PowerShell：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://your-hub/install-agent.ps1 | iex" -Server https://your-hub -Token <token>
+```
+
+二进制在 `C:\Program Files\probe\probe-agent.exe`，token 写在旁边的 `agent.env`，注册为
+`probe-agent` Windows 服务；`--register` / `--iface` / `--interval` / `--insecure` / `--upgrade`
+/ `--uninstall` 参数与 Linux 一致，需以管理员身份运行。
+
 ## 构建
 
 需要 Rust stable 与 node。全新 clone 先跑一次 `make theme`（公开页要备好依赖和 dist），
@@ -118,9 +134,10 @@ make clean    # 清掉 dist 与 target
 
 ## 发布
 
-推 `v*` tag 触发 `.github/workflows/release.yml`，出 x86_64 / aarch64 musl 二进制并用
-ed25519 签名。tag 是**纯发行序号**（单调递增、永不复用），不等于任何组件版本；两个组件的
-`Cargo.toml` 各管各的号，本次没改的组件原样继承上一版二进制与签名。
+推 `v*` tag 触发 `.github/workflows/release.yml`，出 Linux x86_64 / aarch64 musl 与
+Windows x86_64 二进制并用 ed25519 签名。tag 是**纯发行序号**（单调递增、永不复用），
+不等于任何组件版本；两个组件的 `Cargo.toml` 各管各的号，本次没改的组件原样继承上一版
+二进制与签名。
 
 ```sh
 make release VERSION=0.2.2            # 两个组件同号

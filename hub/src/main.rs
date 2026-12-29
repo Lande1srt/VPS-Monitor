@@ -256,7 +256,7 @@ fn forwarded_proto(headers: &HeaderMap) -> Option<&str> {
 /// both keep is the shape -- one directory holding `versions.json` and the
 /// assets by name -- since the signature, not the address, is what makes a
 /// release trustworthy. See [`release_source`].
-pub const REPO: &str = "imlilian/vps-probe";
+pub const REPO: &str = "Lande1srt/VPS-Monitor";
 
 /// The address a hub fetches releases from when nothing else was said.
 pub fn official_release_base() -> String {
@@ -361,6 +361,12 @@ async fn install_script() -> Response {
     ([(header::CONTENT_TYPE, "text/x-shellscript")], include_str!("../install-agent.sh")).into_response()
 }
 
+/// The Windows one-line installer, served the same way as [`install_script`]:
+/// the hub relays the binary, so a Windows node need only reach the hub.
+async fn install_ps1_script() -> Response {
+    ([(header::CONTENT_TYPE, "text/plain")], include_str!("../install-agent.ps1")).into_response()
+}
+
 /// Where one agent binary of the current release is, given the asset directory
 /// [`asset_base_now`] resolved.
 ///
@@ -370,7 +376,10 @@ async fn install_script() -> Response {
 /// remains within the bounds `agent_binary` already enforces: four concurrent
 /// transfers, a response within [`RELAY_HEAD`], a capped body and a signature.
 fn release_url(asset_base: &str, arch: &str) -> String {
-    format!("{asset_base}/probe-agent-{arch}-unknown-linux-musl")
+    match arch.strip_suffix("-windows") {
+        Some(base) => format!("{asset_base}/probe-agent-{base}-pc-windows-msvc.exe"),
+        None => format!("{asset_base}/probe-agent-{arch}-unknown-linux-musl"),
+    }
 }
 
 /// Places the panel's GitHub proxy in front of a github.com URL when one is
@@ -631,8 +640,8 @@ impl<S: futures_core::Stream + Unpin> futures_core::Stream for Metered<S> {
 /// The key the agent's release job signs each binary with (ed25519, the raw 32
 /// bytes). Rotating it takes a hub release.
 const AGENT_SIGNING_KEY: [u8; 32] = [
-    0x11, 0x68, 0xdd, 0x76, 0xce, 0x3d, 0xab, 0xde, 0xf2, 0xbf, 0x7f, 0xf3, 0x58, 0xb4, 0x0b, 0x31, 0xee,
-    0xbf, 0x03, 0xb3, 0xef, 0x2b, 0xef, 0xde, 0xe0, 0xd6, 0x6a, 0xf1, 0xe5, 0xce, 0xfa, 0x8f,
+    0x9b, 0x75, 0xe8, 0xc0, 0x49, 0xb3, 0xdc, 0x7f, 0x61, 0xde, 0xd3, 0xeb, 0xa6, 0x09, 0x81, 0x94,
+    0x97, 0x19, 0x8c, 0xda, 0xc9, 0xa4, 0x3c, 0xe2, 0xc4, 0xd0, 0xcc, 0xab, 0x8a, 0x0a, 0x48, 0xa2,
 ];
 
 /// Far above the 1.8 MB an agent weighs; bounds what a proxy can make the hub
@@ -650,8 +659,29 @@ fn signed(key: &[u8], binary: &[u8], signature: &[u8]) -> bool {
 /// other's signed binary, and `install-agent.sh` would replace a running agent with
 /// one that cannot start.
 fn built_for(binary: &[u8], arch: &str) -> bool {
+    if arch.ends_with("-windows") {
+        return built_for_pe(binary);
+    }
     let machine: u16 = if arch == "aarch64" { 183 } else { 62 };
     binary.get(18..20).is_some_and(|m| u16::from_le_bytes([m[0], m[1]]) == machine)
+}
+
+/// Whether `binary` is a PE executable (Windows). The COFF machine field after
+/// the PE signature names the architecture; the hub relays only AMD64, the one
+/// target the Windows agent is built for.
+fn built_for_pe(binary: &[u8]) -> bool {
+    // `MZ`, then the PE header at the offset e_lfanew names.
+    if binary.get(0..2) != Some(&[b'M', b'Z']) {
+        return false;
+    }
+    let Some(pe) = binary.get(0x3c..0x40).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) else {
+        return false;
+    };
+    // `PE\0\0`, then the COFF machine field four bytes on.
+    if binary.get(pe..pe + 4) != Some(&[b'P', b'E', 0, 0]) {
+        return false;
+    }
+    binary.get(pe + 4..pe + 6).is_some_and(|m| u16::from_le_bytes([m[0], m[1]]) == 0x8664)
 }
 
 /// Whether the hub may hand `binary` to `install-agent.sh` on an `arch` machine.
@@ -724,7 +754,7 @@ impl futures_core::Stream for Once {
 /// cannot produce a signature that verifies. The key is the hub's, not the
 /// release's, so an agent release needs no hub release.
 async fn agent_binary(State(app): State<Shared>, Path(arch): Path<String>) -> Response {
-    if !matches!(arch.as_str(), "x86_64" | "aarch64") {
+    if !matches!(arch.as_str(), "x86_64" | "aarch64" | "x86_64-windows") {
         return api::answer(StatusCode::NOT_FOUND, "unknown architecture");
     }
     let asked = tokio::time::Instant::now();
@@ -1102,6 +1132,7 @@ fn router(app: Shared) -> Router {
                 .route("/api/agent/register", post(api::agent_register))
                 .route("/install-agent.sh", get(install_script))
                 .route("/install.sh", get(install_script))
+                .route("/install-agent.ps1", get(install_ps1_script))
                 .route("/probe/{arch}", get(agent_binary))
                 .layer(tower_http::limit::RequestBodyLimitLayer::new(64 * 1024))
                 .with_state(app.clone()),
@@ -1921,7 +1952,7 @@ mod tests {
         let app = app("");
         let direct = version_url(&app);
         assert_eq!(
-            direct, "https://github.com/imlilian/vps-probe/releases/latest/download/versions.json",
+            direct, "https://github.com/Lande1srt/VPS-Monitor/releases/latest/download/versions.json",
             "the same URL this built before the source became a setting"
         );
 
@@ -1932,7 +1963,7 @@ mod tests {
         // The assets follow the versions URL, so the prefix survives into the
         // directory the binary is fetched from.
         let base = asset_base(&version_url(&app), "");
-        assert_eq!(base, "https://ghfast.top/https://github.com/imlilian/vps-probe/releases/latest/download");
+        assert_eq!(base, "https://ghfast.top/https://github.com/Lande1srt/VPS-Monitor/releases/latest/download");
         assert_eq!(
             release_url(&base, "x86_64"),
             format!(

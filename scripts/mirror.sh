@@ -34,7 +34,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-REPO="imlilian/vps-probe"
+REPO="Lande1srt/VPS-Monitor"
 SOURCE="https://github.com/$REPO/releases/latest/download"
 DEST=""
 PUBLIC_BASE=""
