@@ -258,9 +258,17 @@ async fn main() -> Result<()> {
 
 #[cfg(target_os = "windows")]
 fn main() -> Result<()> {
+    // The env file must be loaded before parse_args: a service started by the
+    // SCM has no --server/--token on the command line (sc create's binPath is
+    // just "probe-agent.exe --service --interval N"), and parse_args falls back
+    // to the PROBE_* env vars. Loading the file first populates those vars;
+    // loading it after parse_args would see an empty environment, call usage(),
+    // and exit(2) before the service ever reaches run().
+    if std::env::args().any(|a| a == "--service") {
+        load_env_file();
+    }
     let args = parse_args()?;
     if args.service {
-        load_env_file();
         crate::service::run()
     } else {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
