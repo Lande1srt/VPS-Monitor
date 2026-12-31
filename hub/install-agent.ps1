@@ -181,8 +181,13 @@ if ($Interval -notmatch '^\d+$' -or [int]$Interval -lt 1 -or [int]$Interval -gt 
 # The service runs the binary with --service, which reads agent.env next to the
 # executable; the interval and plaintext flag travel in the command line, as the
 # Linux unit's ExecStart does.
-$binPath = "`"$Bin`" --service --interval $Interval"
-if ($Insecure) { $binPath += " --insecure" }
+#
+# The quotes must wrap the exe path *and* its arguments: sc.exe's parser splits
+# a bare `"path" args` value on whitespace and rejects the stray tokens with
+# 1639 (invalid command line). One quoted string is what it accepts.
+$svcArgs = "--service --interval $Interval"
+if ($Insecure) { $svcArgs += " --insecure" }
+$binPath = "`"$Bin $svcArgs`""
 
 sc.exe delete $Svc 2>$null | Out-Null
 sc.exe create $Svc binPath= $binPath start= auto | Out-Null
@@ -192,7 +197,10 @@ sc.exe failure $Svc reset= 0 actions= restart/5000/restart/5000/restart/5000 | O
 sc.exe start $Svc | Out-Null
 
 Start-Sleep -Seconds 3
-$status = sc.exe query $Svc
+# sc.exe query returns an array of lines; `$status -notmatch` filters elements
+# rather than testing the whole output, so any line without RUNNING (the
+# SERVICE_NAME line, for one) made the check fail even on a running service.
+$status = (sc.exe query $Svc) -join "`n"
 if ($status -notmatch 'RUNNING') {
     Write-Error "$Svc did not start; see: sc.exe query $Svc"
     exit 1
