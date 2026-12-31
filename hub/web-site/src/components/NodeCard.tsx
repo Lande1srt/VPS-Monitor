@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from "react"
-import { Activity, Clock, Cpu, HardDrive, MemoryStick, Network, Plug, WifiOff, type LucideIcon } from "lucide-react"
+import { Activity, AppWindow, Clock, Cpu, HardDrive, MemoryStick, Network, Plug, WifiOff, type LucideIcon } from "lucide-react"
 import {
   siAlmalinux, siAlpinelinux, siArchlinux, siCentos, siDebian, siFedora, siLinux, siOpensuse, siRedhat,
   siRockylinux, siUbuntu, type SimpleIcon,
@@ -119,6 +119,18 @@ export function Country({ node }: { node: Node }) {
  */
 export function OsMark({ os, className }: { os: string; className?: string }) {
   const name = os.toLowerCase()
+  // A Windows node reports "Windows 10" / "Windows Server 2022" etc.; simple-icons
+  // ships no Windows brand, so the lucide AppWindow icon stands in. Linux distros
+  // keep their brand logo from simple-icons.
+  if (name.includes("windows")) {
+    return (
+      <AppWindow
+        role="img"
+        className={cn("shrink-0 distro-mark", className ?? "size-3")}
+        aria-label={osName(os)}
+      />
+    )
+  }
   const icon = DISTROS.find(([key]) => name.includes(key))?.[1] ?? siLinux
   return (
     <svg

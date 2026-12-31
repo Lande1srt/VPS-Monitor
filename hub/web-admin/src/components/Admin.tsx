@@ -1415,19 +1415,40 @@ function BillingForm({ node, onClose, onSaved }: {
   )
 }
 
-// Each command runs the hub's own install-agent.sh and is offered only on an https
+// The two installers the hub serves: install-agent.sh for Linux nodes and
+// install-agent.ps1 for Windows. Both relay through the same hub, so the node
+// only needs to reach the hub it is already told about.
+export type InstallOS = "linux" | "windows"
+
+// Each command runs the hub's own installer and is offered only on an https
 // domain entry. `args` receives that entry, which the agent is also given as
-// --server.
-function scriptCommand(site: string, args: (site: string) => string[]) {
+// --server. On Windows the PowerShell call takes args as -flags, not sh-style.
+function scriptCommand(os: InstallOS, site: string, args: (site: string) => string[]) {
   site = provisioningSite(site)
-  return site && `curl -fsSL ${site}/install-agent.sh | sh -s -- ${args(site).join(" ")}`
+  if (!site) return ""
+  if (os === "windows") {
+    // Download the ps1, compile it to a ScriptBlock inline, then invoke it
+    // with -Server/-Token. No $ variable is used on purpose: a $ inside the
+    // double-quoted -Command string would be expanded by the outer shell
+    // (PowerShell terminal) before reaching powershell.exe, breaking the
+    // command. Inlining (irm URL) into Create() avoids that entirely and
+    // works in both CMD and PowerShell terminals.
+    const flags = args(site)
+      .map((a) => {
+        const m = a.match(/^--(\S+)\s+(.*)$/)
+        return m ? `-${m[1]} ${m[2]}` : a
+      })
+      .join(" ")
+    return `powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm ${site}/install-agent.ps1))) ${flags}"`
+  }
+  return `curl -fsSL ${site}/install-agent.sh | sh -s -- ${args(site).join(" ")}`
 }
 
 // Built here rather than fetched: the install dialog reads the token on its own,
 // so viewing an install command is a read rather than an action. Reissuing one to
 // display it would take the running agent offline.
-function installCommand(site: string, token: string, seconds: number | undefined, iface: string | undefined) {
-  return scriptCommand(site, (s) => [`--server ${s}`, `--token ${token}`, ...intervalArg(seconds), ...ifaceArg(iface)])
+function installCommand(os: InstallOS, site: string, token: string, seconds: number | undefined, iface: string | undefined) {
+  return scriptCommand(os, site, (s) => [`--server ${s}`, `--token ${token}`, ...intervalArg(seconds), ...ifaceArg(iface)])
 }
 
 // Left out untouched, as an untouched --iface is: a rerun then keeps what the
@@ -1446,20 +1467,20 @@ function ifaceArg(iface: string | undefined) {
 // within the window it opened, and each machine exchanges it for a token of its
 // own, so unlike an install command this text is no one's credential and can be
 // sent to every machine as it is.
-function registerCommand(site: string, key: string, seconds: number | undefined, iface: string | undefined) {
-  return scriptCommand(site, (s) => [`--server ${s}`, `--register ${key}`, ...intervalArg(seconds), ...ifaceArg(iface)])
+function registerCommand(os: InstallOS, site: string, key: string, seconds: number | undefined, iface: string | undefined) {
+  return scriptCommand(os, site, (s) => [`--server ${s}`, `--register ${key}`, ...intervalArg(seconds), ...ifaceArg(iface)])
 }
 
 // Carries no token, so it is the same for every node and remains valid after the
 // node is deleted.
-function uninstallCommand(site: string) {
-  return scriptCommand(site, () => ["--uninstall"])
+function uninstallCommand(os: InstallOS, site: string) {
+  return scriptCommand(os, site, () => ["--uninstall"])
 }
 
 // Also the same for every node: install-agent.sh reads the token and the hub address
 // from the machine's own env file.
-function upgradeCommand(site: string) {
-  return scriptCommand(site, () => ["--upgrade"])
+function upgradeCommand(os: InstallOS, site: string) {
+  return scriptCommand(os, site, () => ["--upgrade"])
 }
 
 export type Versions = {
@@ -1850,7 +1871,8 @@ function RegisterDialog({ site, reg, onClose }: {
 }) {
   const iface = useIfaceOption(undefined)
   const interval = useIntervalOption()
-  const command = reg.left > 0 && iface.valid ? registerCommand(site, reg.key, interval.flag, iface.flag) : ""
+  const [os, setOs] = useState<InstallOS>("linux")
+  const command = reg.left > 0 && iface.valid ? registerCommand(os, site, reg.key, interval.flag, iface.flag) : ""
   const clock = `${Math.floor(reg.left / 60)}:${String(reg.left % 60).padStart(2, "0")}`
 
   return (
@@ -1865,6 +1887,21 @@ function RegisterDialog({ site, reg, onClose }: {
             {"开一个一小时的注册窗口。期间这条命令在任意机器上跑一次，那台机器就会自己出现在列表里，" +
               "名字默认是「节点 N」（N 是节点编号）。命令里没有任何一台机器的凭证，可以同时发给多台机器。"}
           </p>
+          <section className="space-y-3">
+            <h3 className="text-sm font-medium">操作系统</h3>
+            <div className="flex gap-2">
+              {(["linux", "windows"] as InstallOS[]).map((o) => (
+                <Button
+                  key={o}
+                  variant={os === o ? "default" : "outline"}
+                  size="sm"
+                  onClick={() => setOs(o)}
+                >
+                  {o === "linux" ? "Linux" : "Windows"}
+                </Button>
+              ))}
+            </div>
+          </section>
           <section className="space-y-3">
             <h3 className="text-sm font-medium">安装选项</h3>
             <IntervalOption option={interval} batch />
@@ -2026,6 +2063,11 @@ function InstallDialog({ node, site, onClose, onRotated }: {
   const [confirmRotate, setConfirmRotate] = useState(false)
   const iface = useIfaceOption(currentIface(node))
   const interval = useIntervalOption(node.interval)
+  // Default to Windows when the node already reports a Windows OS; a new node
+  // that has not reported yet falls back to Linux.
+  const [os, setOs] = useState<InstallOS>(() =>
+    typeof node.os === "string" && /windows/i.test(node.os) ? "windows" : "linux"
+  )
 
   // Read as the dialog opens rather than carried in the node list, where it
   // would share an answer with strings agents report. A token rotated meanwhile
@@ -2038,7 +2080,7 @@ function InstallDialog({ node, site, onClose, onRotated }: {
     return () => { live = false }
   }, [node.id])
 
-  const command = token && iface.valid ? installCommand(site, token, interval.flag, iface.flag) : ""
+  const command = token && iface.valid ? installCommand(os, site, token, interval.flag, iface.flag) : ""
   const placeholder = token ? "网卡名有误，改正后显示命令" : unread ? `读取凭证失败：${unread}` : "正在读取凭证…"
 
   async function rotate() {
@@ -2070,6 +2112,21 @@ function InstallDialog({ node, site, onClose, onRotated }: {
           {node.agent_version && <DialogDescription>当前 agent v{node.agent_version}</DialogDescription>}
         </DialogHeader>
         <div className="space-y-5">
+          <section className="space-y-3">
+            <h3 className="text-sm font-medium">操作系统</h3>
+            <div className="flex gap-2">
+              {(["linux", "windows"] as InstallOS[]).map((o) => (
+                <Button
+                  key={o}
+                  variant={os === o ? "default" : "outline"}
+                  size="sm"
+                  onClick={() => setOs(o)}
+                >
+                  {o === "linux" ? "Linux" : "Windows"}
+                </Button>
+              ))}
+            </div>
+          </section>
           <section className="space-y-3">
             <h3 className="text-sm font-medium">安装选项</h3>
             <IntervalOption option={interval} />
@@ -2165,7 +2222,7 @@ function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refresh: () =
     added.current = null
   })
   const searching = query.trim() !== "" || group !== "all"
-  const uninstall = refusal ? "" : uninstallCommand(site)
+  const uninstall = refusal ? "" : uninstallCommand("linux", site)
 
   async function remove() {
     if (!deleting) return
@@ -4343,7 +4400,7 @@ function Update({ versions, reload, nodes, site, refusal }: {
   }
   const outdated = outdatedAgents(nodes, versions.agent_latest)
   const offline = outdated.filter((n) => !n.online).length
-  const upgrade = refusal ? "" : upgradeCommand(site)
+  const upgrade = refusal ? "" : upgradeCommand("linux", site)
   const unreachable = !versions.hub_latest && !versions.agent_latest
 
   // Applied on the spot: one switch, and the navigation changes with it.

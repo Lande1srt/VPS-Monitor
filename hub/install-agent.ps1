@@ -92,12 +92,15 @@ if ($Server) {
 }
 
 # The scheme in lowercase, as the checks below match it.
+# ${scheme} — not $scheme, because PowerShell parses "$scheme://" as a
+# drive-qualified variable ($scheme:), like $env:PATH, and throws ParseException
+# since no "scheme:" drive exists. Braces delimit the name explicitly.
 if ($Server -match '^(.*?)://(.*)$') {
     $scheme = $Matches[1].ToLower()
-    $Server = "$scheme://$($Matches[2])"
+    $Server = "${scheme}://$($Matches[2])"
 } else {
     $scheme = if ($Insecure) { "http" } else { "https" }
-    $Server = "$scheme://$Server"
+    $Server = "${scheme}://$Server"
 }
 
 # Same plaintext refusal as the Linux installer: the binary is fetched over this

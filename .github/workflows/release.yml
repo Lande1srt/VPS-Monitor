@@ -253,7 +253,15 @@ jobs:
           cp hub/install-hub.sh dist/
           cp hub/install-agent.ps1 dist/
           (cd dist && sha256sum probe-hub-*-musl probe-agent-*-musl probe-agent-*-msvc.exe install-hub.sh install-agent.ps1 > sha256sums.txt)
-          # 5) One create, once every asset is in place.
-          gh release create "$GITHUB_REF_NAME" \
-            dist/probe-hub-* dist/probe-agent-* dist/install-hub.sh dist/sha256sums.txt \
-            dist/versions.json --generate-notes
+          # 5) One publish, once every asset is in place. If the release already
+          #    exists (e.g. the user published an empty release from the web UI
+          #    to trigger this workflow), create would fail; upload instead.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/probe-hub-* dist/probe-agent-* dist/install-hub.sh dist/sha256sums.txt \
+              dist/versions.json --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/probe-hub-* dist/probe-agent-* dist/install-hub.sh dist/sha256sums.txt \
+              dist/versions.json --generate-notes
+          fi
