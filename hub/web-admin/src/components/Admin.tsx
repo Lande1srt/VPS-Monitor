@@ -4455,7 +4455,8 @@ function Update({ versions, reload, nodes, site, refusal }: {
   }
   const outdated = outdatedAgents(nodes, versions.agent_latest)
   const offline = outdated.filter((n) => !n.online).length
-  const upgrade = refusal ? "" : upgradeCommand("linux", site)
+  const upgradeLinux = refusal ? "" : upgradeCommand("linux", site)
+  const upgradeWindows = refusal ? "" : upgradeCommand("windows", site)
   const unreachable = !versions.hub_latest && !versions.agent_latest
 
   // Applied on the spot: one switch, and the navigation changes with it.
@@ -4515,14 +4516,25 @@ function Update({ versions, reload, nodes, site, refusal }: {
         {(outdated.length > 0 || !versions.agent_latest) && (
           <>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              以 root 在每台机器上执行一次。不含凭证，沿用机器上已有的设置，不会新建节点。
+              Linux 以 root、Windows 以管理员在每台机器上执行一次。不含凭证，沿用机器上已有的设置，不会新建节点。
             </p>
-            {upgrade ? (
+            {upgradeLinux ? (
               // The command alone: the copy button now sits in the block, and
               // the two links that used to be here (release notes, how to do it
               // in bulk) are gone -- both were reported as landing on the wrong
               // page, and neither is needed for the one thing this card says.
-              <Command copy={upgrade}>{upgrade}</Command>
+              // Both installers are shown, as in the delete dialog: which OS the
+              // node reports does not decide where the command is pasted.
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <Label className="text-sm font-medium">升级 agent（Linux）</Label>
+                  <Command copy={upgradeLinux}>{upgradeLinux}</Command>
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-sm font-medium">升级 agent（Windows）</Label>
+                  <Command copy={upgradeWindows}>{upgradeWindows}</Command>
+                </div>
+              </div>
             ) : (
               <p className="text-xs text-muted-foreground">{refusal}</p>
             )}
