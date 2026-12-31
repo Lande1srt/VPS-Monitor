@@ -37,8 +37,22 @@ fn respond(app: &App, path: &str, query: Option<&str>, known: Option<&str>, shel
     // shows as what clearing the setting returns to.
     let setting = ICON_PATHS.iter().find(|(icon, _)| *icon == path).map(|&(_, key)| key);
     if let Some(key) = setting.filter(|_| query != Some("theme")) {
-        if let Some(Ok((mime, data))) = app.db.get(key).filter(|v| !v.is_empty()).as_deref().map(site_icon) {
-            return icon(path, mime, data, known);
+        if let Some(value) = app.db.get(key).filter(|v| !v.is_empty()) {
+            // An external icon is fetched from its own address: the shell
+            // links to it directly, and the paths browsers ask for unprompted
+            // (favicon.ico, apple-touch-icon-precomposed.png) redirect there.
+            if let Some(url) = external_icon(&value) {
+                if let Ok(location) = header::HeaderValue::from_str(url) {
+                    return (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, location), (header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"))],
+                    )
+                        .into_response();
+                }
+            }
+            if let Ok((mime, data)) = site_icon(&value) {
+                return icon(path, mime, data, known);
+            }
         }
     }
 
@@ -80,6 +94,18 @@ fn stamp_icons(app: &App, html: Vec<u8>) -> Vec<u8> {
         if !text.contains(&quoted) {
             continue;
         }
+        // An external icon is the URL itself: the browser fetches it directly,
+        // and a changed setting is a changed URL with nothing to bust.
+        let setting = ICON_PATHS.iter().find(|(icon, _)| *icon == path).map(|&(_, key)| key);
+        if let Some(url) = setting
+            .and_then(|key| app.db.get(key))
+            .filter(|v| !v.is_empty())
+            .as_deref()
+            .and_then(external_icon)
+        {
+            text = text.replace(&quoted, &format!("\"{url}\""));
+            continue;
+        }
         let served = respond(app, path, None, None, &|html| html);
         let Some(etag) = served.headers().get(header::ETAG).and_then(|v| v.to_str().ok()) else { continue };
         text = text
@@ -107,6 +133,20 @@ const ICON_PATHS: &[(&str, &str)] = &[
 /// which their base64 forms (a third larger) fit beneath with room for the
 /// rest of the form. The panel scales whatever it is given down to fit.
 pub const MAX_ICON: usize = 20 * 1024;
+
+/// Whether `value` names an external icon: an `https://` URL the browser fetches
+/// itself, instead of a data URL the hub holds the bytes of. The shell writes it
+/// into `href="..."` unchanged and the icon routes redirect to it, so it is held
+/// to what fits there -- printable ASCII without the characters that would end
+/// the attribute -- and to a bounded length.
+pub fn external_icon(value: &str) -> Option<&str> {
+    let rest = value.strip_prefix("https://")?;
+    if rest.is_empty() || value.len() > 2048 {
+        return None;
+    }
+    let fits = |b: u8| b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\\');
+    value.bytes().all(fits).then_some(value)
+}
 
 /// Decodes the `favicon` or `touch_icon` setting, a `data:image/...;base64,` URL, into the
 /// bytes and the type they actually are. The declared type is not trusted: the
@@ -194,8 +234,12 @@ fn embedded<T: RustEmbed>(requested: &str, remedy: &str, known: Option<&str>, sh
 ///
 /// `ws:` and `wss:` are named because `'self'` matches the page's own http(s)
 /// origin only, while the live feed opens a WebSocket, a scheme of its own.
+///
+/// `img-src` admits `https:` for the one image an operator may point at another
+/// host: an external site icon, shown in the panel's preview beside the upload.
+/// Images alone; scripts stay `'self'`.
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-     img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; \
+     img-src 'self' data: https:; connect-src 'self' ws: wss:; frame-ancestors 'none'; \
      base-uri 'none'; form-action 'self'";
 
 /// Serves one file with the caching policy its path warrants.
@@ -339,5 +383,38 @@ mod tests {
         // Only the icon that changed moves.
         let touch = |html: &str| html.split("apple-touch-icon.png").nth(1).unwrap().to_owned();
         assert_eq!(touch(&after), touch(&before));
+    }
+
+    /// An external icon is a URL the browser fetches itself: the shell points
+    /// at it directly, and the paths asked for unprompted redirect to it.
+    #[test]
+    fn an_external_icon_is_linked_and_redirected_to() {
+        assert_eq!(
+            external_icon("https://cdn.example.com/i.png"),
+            Some("https://cdn.example.com/i.png")
+        );
+        for bad in [
+            "",
+            "https://",
+            "http://cdn.example.com/i.png",
+            "https://cdn.example.com/i.png\" onload=\"x",
+            "https://cdn.example.com/i.png<script>",
+            "https://cdn.example.com/i.png ",
+            "https://cdn.example.com/图标.png",
+        ] {
+            assert!(external_icon(bad).is_none(), "{bad}");
+        }
+
+        let app = App::for_test(crate::db::Db::open(":memory:").unwrap());
+        app.db.set("favicon", "https://cdn.example.com/i.png").unwrap();
+        let html = br#"<link rel="icon" href="/favicon.svg" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" />"#;
+        let shell = String::from_utf8(stamp_icons(&app, html.to_vec())).unwrap();
+        assert!(shell.contains(r#"href="https://cdn.example.com/i.png""#), "{shell}");
+        // The untouched icon still carries its bytes-derived URL.
+        assert!(shell.contains(r#"href="/apple-touch-icon.png?v="#), "{shell}");
+
+        let served = respond(&app, "favicon.ico", None, None, &|html| html);
+        assert_eq!(served.status(), StatusCode::FOUND);
+        assert_eq!(served.headers()[header::LOCATION], "https://cdn.example.com/i.png");
     }
 }

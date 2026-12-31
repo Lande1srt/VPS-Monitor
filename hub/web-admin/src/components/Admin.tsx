@@ -3040,6 +3040,13 @@ function SiteAddressField({
 function SettingsTab({ onSaved, hubSite, siteFixed }: { onSaved: () => void; hubSite: string; siteFixed: boolean }) {
   const { s, saved, error, reload, set, save } = useSettings()
   const iconPicker = useRef<HTMLInputElement>(null)
+  // The external icon address as typed; follows what the hub holds when that is
+  // an address already.
+  const [iconUrl, setIconUrl] = useState("")
+  const heldFavicon = String(s?.favicon ?? "")
+  useEffect(() => {
+    setIconUrl(/^https:\/\//.test(heldFavicon) ? heldFavicon : "")
+  }, [heldFavicon])
   if (!s) return <PageState error={error} retry={reload} cards={1} />
   const cdnOnly = s.origin_cdn_only === "on"
   // Applied on its own, as soon as a file is picked: a picked file is already a
@@ -3050,12 +3057,32 @@ function SettingsTab({ onSaved, hubSite, siteFixed }: { onSaved: () => void; hub
       // `apple-touch-icon`), and each carries its own path: rewriting only the
       // first match -- the .ico -- leaves the others cached under the URL the
       // browser actually prefers. Each keeps its path and gains the query.
+      // An external icon is the address itself; one the hub holds keeps its
+      // path, and the query is what makes the browser fetch the new bytes.
       if (!ok) return
+      const external = /^https:\/\//.test(icons.favicon)
       for (const link of document.querySelectorAll<HTMLLinkElement>('link[rel="icon"], link[rel="apple-touch-icon"]')) {
         const href = link.getAttribute("href") ?? ""
-        link.href = `${href.split("?")[0]}?${Date.now()}`
+        if (external) {
+          link.href = icons.favicon
+        } else {
+          const path = href.startsWith("/")
+            ? href.split("?")[0]
+            : link.rel === "apple-touch-icon"
+              ? "/admin/apple-touch-icon.png"
+              : "/admin/favicon.svg"
+          link.href = `${path}?${Date.now()}`
+        }
       }
     })
+  const applyIconUrl = () => {
+    const url = iconUrl.trim()
+    if (!/^https:\/\/\S+$/.test(url)) {
+      toast.error("外部图标地址要以 https:// 开头")
+      return
+    }
+    saveIcons({ favicon: url, touch_icon: url }, "站点图标已更新")
+  }
 
   // The form is saved whole, so anything that differs from what the hub holds is
   // a draft -- the two switches included, whose position is easy to read as
@@ -3117,39 +3144,58 @@ function SettingsTab({ onSaved, hubSite, siteFixed }: { onSaved: () => void; hub
               placeholder="30"
             />
           </Field>
-          <Field label="站点图标" hint="标签页、书签和手机主屏幕上的图标，选好即生效">
-            <div className="flex items-center gap-2">
-              {!s.favicon && <span className="text-sm text-muted-foreground">默认</span>}
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-md border">
-                <img src={String(s.favicon || "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" />
-              </div>
-              <Button size="sm" variant="outline" onClick={() => iconPicker.current?.click()}>
-                <Upload /> 选择图标
-              </Button>
-              {s.favicon && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => saveIcons({ favicon: "", touch_icon: "" }, "已换回默认图标")}
-                >
-                  用默认的
+          <Field label="站点图标" hint="标签页、书签和手机主屏幕上的图标，选好即生效；也可以填外部图片 URL">
+            <div className="space-y-2">
+              <div className="flex items-center gap-2">
+                {!s.favicon && <span className="text-sm text-muted-foreground">默认</span>}
+                <div className="flex size-9 shrink-0 items-center justify-center rounded-md border">
+                  <img src={String(s.favicon || "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" />
+                </div>
+                <Button size="sm" variant="outline" onClick={() => iconPicker.current?.click()}>
+                  <Upload /> 选择图标
                 </Button>
-              )}
-              <input
-                ref={iconPicker}
-                type="file"
-                accept="image/png,image/x-icon,image/svg+xml,image/webp,image/jpeg,image/gif,.ico"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0]
-                  e.target.value = ""
-                  if (!file) return
-                  siteIcons(file).then(
-                    (icons) => saveIcons(icons, "站点图标已更新"),
-                    (e: Error) => toast.error(e.message),
-                  )
-                }}
-              />
+                {s.favicon && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => saveIcons({ favicon: "", touch_icon: "" }, "已换回默认图标")}
+                  >
+                    用默认的
+                  </Button>
+                )}
+                <input
+                  ref={iconPicker}
+                  type="file"
+                  accept="image/png,image/x-icon,image/svg+xml,image/webp,image/jpeg,image/gif,.ico"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0]
+                    e.target.value = ""
+                    if (!file) return
+                    siteIcons(file).then(
+                      (icons) => saveIcons(icons, "站点图标已更新"),
+                      (e: Error) => toast.error(e.message),
+                    )
+                  }}
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <Input
+                  value={iconUrl}
+                  onChange={(e) => setIconUrl(e.target.value)}
+                  placeholder="https://example.com/icon.png"
+                  aria-label="外部图标 URL"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault()
+                      applyIconUrl()
+                    }
+                  }}
+                />
+                <Button size="sm" variant="outline" disabled={!iconUrl.trim()} onClick={applyIconUrl}>
+                  使用 URL
+                </Button>
+              </div>
             </div>
           </Field>
         </div>

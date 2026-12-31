@@ -2411,8 +2411,17 @@ fn setting_error(key: &str, value: &Value) -> Option<String> {
         "github_proxy" if !(value.is_empty() || value.starts_with("https://")) => {
             Some("GitHub 代理必须以 https:// 开头：agent 程序经它下载，再安装到每个节点".into())
         }
+        // Either the bytes as a data URL or an https address the browser
+        // fetches itself. Anything else is neither, and the message says which
+        // kind of value is wanted rather than only listing formats.
         "favicon" | "touch_icon" if !value.is_empty() => {
-            crate::frontend::site_icon(value).err().map(Into::into)
+            if value.starts_with("data:") {
+                crate::frontend::site_icon(value).err().map(Into::into)
+            } else if crate::frontend::external_icon(value).is_none() {
+                Some("外部图标地址要以 https:// 开头，且不能含空格、引号或尖括号".into())
+            } else {
+                None
+            }
         }
         "admin_password" if value.len() < 12 => Some("密码至少 12 位".into()),
         "admin_password" => None,
@@ -5019,6 +5028,27 @@ mod tests {
             "localhost:8443",
         ] {
             assert!(setting_error("site_url", &json!(bad)).is_some(), "{bad}");
+        }
+    }
+
+    /// A site icon is either the image's bytes as a data URL or an https
+    /// address the browser fetches itself; everything else is refused.
+    #[test]
+    fn a_site_icon_is_bytes_or_an_https_address() {
+        let data = "data:image/png;base64,iVBORw0KGgo=";
+        for key in ["favicon", "touch_icon"] {
+            assert_eq!(setting_error(key, &json!("")), None, "{key}");
+            assert_eq!(setting_error(key, &json!(data)), None, "{key}");
+            assert_eq!(setting_error(key, &json!("https://cdn.example.com/i.png")), None, "{key}");
+            for bad in [
+                "http://cdn.example.com/i.png",
+                "cdn.example.com/i.png",
+                "//cdn.example.com/i.png",
+                "https://cdn.example.com/i.png\" onload=\"x",
+                "data:image/png;base64,not base64!",
+            ] {
+                assert!(setting_error(key, &json!(bad)).is_some(), "{key} {bad}");
+            }
         }
     }
 
