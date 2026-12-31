@@ -1436,7 +1436,12 @@ function scriptCommand(os: InstallOS, site: string, args: (site: string) => stri
     const flags = args(site)
       .map((a) => {
         const m = a.match(/^--(\S+)\s+(.*)$/)
-        return m ? `-${m[1]} ${m[2]}` : a
+        if (m) return `-${m[1]} ${m[2]}`
+        // A bare `--switch` (--uninstall, --upgrade) keeps its double dash only
+        // as a literal argument to a scriptblock: PowerShell does not bind it to
+        // the `param()` switch, so it needs the single-dash spelling.
+        const bare = a.match(/^--(\S+)$/)
+        return bare ? `-${bare[1]}` : a
       })
       .join(" ")
     return `powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm ${site}/install-agent.ps1))) ${flags}"`
@@ -2222,7 +2227,8 @@ function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refresh: () =
     added.current = null
   })
   const searching = query.trim() !== "" || group !== "all"
-  const uninstall = refusal ? "" : uninstallCommand("linux", site)
+  const uninstallLinux = refusal ? "" : uninstallCommand("linux", site)
+  const uninstallWindows = refusal ? "" : uninstallCommand("windows", site)
 
   async function remove() {
     if (!deleting) return
@@ -2430,18 +2436,21 @@ function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refresh: () =
           onConfirm={remove}
         >
           {/* Deleting the node leaves the agent running on the machine, retrying
-              with a token the hub no longer accepts. */}
-          {uninstall && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <Label className="text-sm font-medium">卸载 agent</Label>
-                <Button variant="ghost" size="sm" onClick={() => copy(uninstall)}>
-                  <Copy className="size-4" /> 复制
-                </Button>
+              with a token the hub no longer accepts. Both installers are shown
+              because the node's own OS is not what decides which machine the
+              command is pasted into. */}
+          {uninstallLinux && uninstallWindows && (
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label className="text-sm font-medium">卸载 agent（Linux）</Label>
+                <Command copy={uninstallLinux}>{uninstallLinux}</Command>
               </div>
-              <Command>{uninstall}</Command>
+              <div className="space-y-1.5">
+                <Label className="text-sm font-medium">卸载 agent（Windows）</Label>
+                <Command copy={uninstallWindows}>{uninstallWindows}</Command>
+              </div>
               <p className="text-xs text-muted-foreground">
-                在这台机器上以 root 执行，停止 agent，删除二进制、env 文件和服务文件。
+                Linux 以 root、Windows 以管理员执行：停止 agent，删除二进制、env 文件和服务。
               </p>
             </div>
           )}
