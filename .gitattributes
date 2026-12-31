@@ -1,0 +1,3 @@
+# Shell scripts are embedded verbatim (include_str!) and served to Linux nodes;
+# a CRLF checkout on Windows turns `set -eu` into an illegal option there.
+*.sh text eol=lf
