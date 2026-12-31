@@ -235,11 +235,15 @@ fn embedded<T: RustEmbed>(requested: &str, remedy: &str, known: Option<&str>, sh
 /// `ws:` and `wss:` are named because `'self'` matches the page's own http(s)
 /// origin only, while the live feed opens a WebSocket, a scheme of its own.
 ///
-/// `img-src` admits `https:` for the one image an operator may point at another
-/// host: an external site icon, shown in the panel's preview beside the upload.
-/// Images alone; scripts stay `'self'`.
+/// `img-src` admits `blob:` for the icon upload: the panel decodes the picked
+/// file by pointing an `Image` at `URL.createObjectURL(file)`, and without the
+/// scheme the browser refuses that load, leaving every upload failing as "this
+/// image cannot be opened". `data:` covers the icons already stored, and `https:`
+/// the one image an operator may point at another host -- an external site icon,
+/// shown in the panel's preview beside the upload. Images alone; scripts stay
+/// `'self'`.
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-     img-src 'self' data: https:; connect-src 'self' ws: wss:; frame-ancestors 'none'; \
+     img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; frame-ancestors 'none'; \
      base-uri 'none'; form-action 'self'";
 
 /// Serves one file with the caching policy its path warrants.
@@ -325,6 +329,9 @@ mod tests {
         assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
         // The live feed is a WebSocket, whose scheme `'self'` does not cover.
         assert!(csp.contains("ws:") && csp.contains("wss:"), "{csp}");
+        // The icon upload decodes the picked file through a blob: URL; without
+        // the scheme every upload fails as "this image cannot be opened".
+        assert!(csp.contains("img-src 'self' data: blob: https:"), "{csp}");
         assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
 
